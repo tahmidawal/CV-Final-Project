@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pth
+*.ckpt
+checkpoints/
+logs/
+outputs/
+renders/dataset.zip
+renders/synthetic_data_pitch_sweep/
+.ipynb_checkpoints/
+wandb/
