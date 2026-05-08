@@ -4,9 +4,11 @@ __pycache__/
 *.pyo
 *.pth
 *.ckpt
+*.deb
 checkpoints/
 logs/
 outputs/
+data_v8/
 renders/dataset.zip
 renders/synthetic_data_pitch_sweep/
 .ipynb_checkpoints/

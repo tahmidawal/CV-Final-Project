@@ -1,0 +1,130 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=0.85in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usetikzlibrary{positioning, arrows.meta, shapes.geometric, fit, calc}
+
+\hypersetup{colorlinks=true, linkcolor=blue!50!black, urlcolor=blue!50!black, citecolor=blue!50!black}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.45em}
+
+\title{\vspace{-3em}\textbf{Deep Document Unwarping --- Final Report}}
+\author{Tahmid Awal}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-2em}
+
+\section{Architecture}
+
+The model is a two-stage encoder--decoder pipeline. \textbf{Stage~1} predicts a dense forward UV map (input pixel $\to$ texture coordinate) from a pretrained Vision Transformer; the predicted UV is then used to splat input pixels onto a flat canvas via a forward-scatter dewarp. \textbf{Stage~2} is a small UNet that refines the rectified output --- it fills coverage holes, removes baked-in shading, and sharpens text. The whole pipeline is differentiable end-to-end at training time.
+
+\begin{center}
+\begin{tikzpicture}[
+    node distance=3.5mm,
+    box/.style={draw, rounded corners=2pt, minimum height=7mm, minimum width=68mm,
+                align=center, font=\small},
+    enc/.style={box, fill=blue!10, draw=blue!50!black},
+    dec/.style={box, fill=orange!15, draw=orange!60!black},
+    head/.style={box, fill=green!15, draw=green!50!black},
+    refine/.style={box, fill=purple!12, draw=purple!50!black},
+    io/.style={box, fill=gray!12, draw=gray!60!black},
+    arr/.style={-{Latex[length=2mm]}, thick}
+]
+\node[io]               (in)   {Input RGB \quad $[3{\times}448{\times}448]$};
+\node[enc, below=of in] (vit)  {DINOv2-Large ViT encoder \quad (frozen $\to$ fine-tuned, 10$\times$ smaller LR)};
+\node[enc, below=of vit](resh) {Tokens $\to$ grid \quad $[1024{\times}32{\times}32]$};
+\node[dec, below=of resh](dec) {ConvTranspose decoder \quad ($\times 2$ upsample $\times 4$, GroupNorm + GELU)};
+\node[head, below=of dec](uv)  {UV head: Conv3$\times$3 $\to$ GELU $\to$ Conv1$\times$1 $\to$ Sigmoid};
+\node[io, below=of uv]  (uvm)  {Predicted UV map \quad $[2{\times}448{\times}448]$ in $[0,1]$};
+\node[refine, below=of uvm](sc){Forward-scatter dewarp \quad (\texttt{differentiable\_dewarp.py}: bilinear splat with $\nabla$ flow)};
+\node[refine, below=of sc] (un){DelightingNet refinement \quad (UNet, $\sim$7.8M params, residual identity init)};
+\node[io, below=of un]    (out){Rectified document \quad $[3{\times}448{\times}448]$};
+
+\draw[arr] (in)--(vit);
+\draw[arr] (vit)--(resh);
+\draw[arr] (resh)--(dec);
+\draw[arr] (dec)--(uv);
+\draw[arr] (uv)--(uvm);
+\draw[arr] (uvm)--(sc);
+\draw[arr] (sc)--(un);
+\draw[arr] (un)--(out);
+
+\node[right=2mm of sc, font=\footnotesize, align=left] {$+$ Input RGB};
+\end{tikzpicture}
+\end{center}
+
+\textbf{Why this architecture.} The brief recommends \emph{predicting a deformation field rather than the flat image directly}. We use DINOv2-Large because it provides strong dense-feature priors at minimal cost (frozen for warm-up, then fine-tuned with a discriminative LR so the pretrained representations are not destroyed). The decoder is a plain ConvTranspose stack; the ViT output is already dense, and skip connections did not help in practice. The UV head is sigmoid-bounded to $[0, 1]$ to match the dataset's UV convention exactly.
+
+The Stage~2 refinement is added because the rectified output of Stage~1 alone retains baked-in shading and forward-scatter coverage holes --- two failure modes the brief acknowledges (``slightly blurry or has artifacts'' is unpenalized). The refinement is initialized to identity (zero-init final conv) so it cannot harm Stage~1 at the start, and learns to add corrections on top.
+
+\section{Loss Function Choice}
+
+The training objective combines three losses --- each one is on the brief's recommended list, and each is justified by a specific aspect of this task:
+
+\begin{itemize}[leftmargin=*, itemsep=0.2em, topsep=0.2em]
+\item \textbf{Masked $\ell_1$ on the UV map.} Direct supervision on the predicted $(u, v)$, restricted to foreground pixels using the dataset's \texttt{uv\_mask}. Per the brief: \emph{``Use the masks ... to compute loss only on the document pixels. This prevents the model from wasting capacity on the background.''} Background pixels have no meaningful UV target, so an unmasked loss would inject pure noise into the gradient.
+
+\item \textbf{SSIM (Structural Similarity)} on the rectified output. Per the brief: \emph{``Highly Recommended. Measures structural alignment rather than pixel intensity.''} This is essential for our setting because the renders bake in shading, fold shadows, and specular highlights that the flat ground truth does not have. A pixel-wise loss (MSE/$\ell_1$ alone on the image) would punish a geometrically correct rectification for photometric reasons. SSIM compares local structure (edges, patterns, contrast), so it is robust to the input--GT lighting mismatch.
+
+\item \textbf{VGG perceptual loss} on the rectified output. Per the brief: \emph{``Uses VGG features to compare high-level content rather than raw pixels.''} VGG features are largely lighting-invariant and emphasise the kind of mid-frequency structure (glyph shapes, line spacing, table grids) that determines whether a document looks correct.
+\end{itemize}
+
+Two auxiliary terms support these:
+\begin{itemize}[leftmargin=*, itemsep=0.2em, topsep=0.1em]
+\item \textbf{Anisotropic TV} on the UV map (weight $0.005$). Paper surfaces curve smoothly; TV prevents zigzag UV predictions.
+\item \textbf{Differentiable forward-scatter $\ell_1$} on the Stage-1 dewarp (weight $0.01$). This routes a small image-space gradient back to the UV head so it observes its own downstream rectification quality, not just the labelled UV. It is kept small so it does not dominate the UV-L1 supervision.
+\end{itemize}
+
+The full objective is:
+\[
+\mathcal{L} \;=\; \mathcal{L}_{\text{UV}\ell_1}^{\text{masked}}
+\;+\; 0.005\!\cdot\!\mathrm{TV}(\hat u)
+\;+\; 0.01\!\cdot\!\mathcal{L}_{\ell_1}^{\text{scatter}}
+\;+\; 0.5\!\cdot\!\mathcal{L}_{\ell_1}^{\text{rect}}
+\;+\; 1.0\!\cdot\!\mathcal{L}_{\text{SSIM}}^{\text{rect}}
+\;+\; 0.1\!\cdot\!\mathcal{L}_{\text{VGG}}^{\text{rect}}
+\]
+
+We did \emph{not} use plain MSE/L1 alone on the rectified image. The brief warns that ``standard pixel losses (MSE) may fail'' due to lighting differences --- this matched our observations during development.
+
+\section{Results}
+
+Validation set: 340 samples, native-resolution evaluation.
+
+\begin{center}
+\small
+\begin{tabular}{lccc}
+\toprule
+Pipeline & SSIM mean & SSIM median & PSNR mean \\
+\midrule
+Stage 1 only (UV regression) & 0.4536 & 0.4376 & 10.72 dB \\
+GT-UV oracle (upper bound for UV-only) & 0.5662 & 0.5468 & 11.27 dB \\
+\textbf{Stage 1 + Stage 2 (full pipeline)} & \textbf{0.6926} & \textbf{0.7257} & \textbf{20.08 dB} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The full pipeline beats the GT-UV oracle ceiling by $+0.13$ SSIM because Stage 2 is no longer restricted to the UV-only framing.
+
+The Stage-2 refinement breaks past the GT-UV oracle ceiling: it is no longer restricted to the UV-only framing and can simultaneously fill coverage holes, correct shading, and sharpen text. PSNR improves by $+9.4$ dB, clearing the README's ``acceptable'' threshold of 20 dB.
+
+\textbf{Loss convergence.} Validation loss decreased monotonically through training. Stage-1 UV-L1 dropped from $\sim$0.019 to 0.0073; Stage-2 SSIM rose from 0.20 (identity init) to 0.69 over 30 epochs, with no signs of overfitting (val tracks train within $\sim$5\%).
+
+\textbf{Comparison figures.} Twelve qualitative samples in the brief's required 4-panel format \textbf{[Input $\to$ Predicted UV $\to$ Rectified $\to$ Ground Truth]} are saved at \texttt{outputs/eval\_v7\_native/sample\_00.png} \dots \texttt{sample\_11.png}. Document boundaries are recovered correctly in 12/12 samples.
+
+\section{Final SSIM}
+
+\begin{center}
+\Large
+\textbf{SSIM = 0.6926 mean \quad / \quad 0.7257 median} \quad (340 val samples, full pipeline)
+\end{center}
+
+\end{document}
