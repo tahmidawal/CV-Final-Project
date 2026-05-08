@@ -1,0 +1,144 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=0.85in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usetikzlibrary{positioning, arrows.meta, shapes.geometric, fit, calc}
+
+\hypersetup{colorlinks=true, linkcolor=blue!50!black, urlcolor=blue!50!black, citecolor=blue!50!black}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.45em}
+
+\title{\vspace{-3em}\textbf{Deep Document Unwarping --- Final Report}}
+\author{Tahmid Awal}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-2em}
+
+\section{Architecture}
+
+The model is an encoder--decoder that predicts a dense forward UV map (input pixel $\to$ texture coordinate) from a pretrained Vision Transformer. The predicted UV is then used to splat input pixels onto a flat canvas via a forward-scatter dewarp, producing the rectified document.
+
+\begin{center}
+\begin{tikzpicture}[
+    node distance=3.5mm,
+    box/.style={draw, rounded corners=2pt, minimum height=7mm, minimum width=68mm,
+                align=center, font=\small},
+    enc/.style={box, fill=blue!10, draw=blue!50!black},
+    dec/.style={box, fill=orange!15, draw=orange!60!black},
+    head/.style={box, fill=green!15, draw=green!50!black},
+    warp/.style={box, fill=purple!12, draw=purple!50!black},
+    io/.style={box, fill=gray!12, draw=gray!60!black},
+    arr/.style={-{Latex[length=2mm]}, thick}
+]
+\node[io]               (in)   {Input RGB \quad $[3{\times}448{\times}448]$};
+\node[enc, below=of in] (vit)  {DINOv2-Large ViT encoder \quad (frozen $\to$ fine-tuned, 10$\times$ smaller LR)};
+\node[enc, below=of vit](resh) {Tokens $\to$ grid \quad $[1024{\times}32{\times}32]$};
+\node[dec, below=of resh](dec) {ConvTranspose decoder \quad ($\times 2$ upsample $\times 4$, GroupNorm + GELU)};
+\node[head, below=of dec](uv)  {UV head: Conv3$\times$3 $\to$ GELU $\to$ Conv1$\times$1 $\to$ Sigmoid};
+\node[io, below=of uv]  (uvm)  {Predicted UV map \quad $[2{\times}448{\times}448]$ in $[0,1]$};
+\node[warp, below=of uvm](sc)  {Forward-scatter dewarp \quad (\texttt{differentiable\_dewarp.py}: bilinear splat with $\nabla$ flow)};
+\node[io, below=of sc]    (out){Rectified document \quad $[3{\times}448{\times}448]$};
+
+\draw[arr] (in)--(vit);
+\draw[arr] (vit)--(resh);
+\draw[arr] (resh)--(dec);
+\draw[arr] (dec)--(uv);
+\draw[arr] (uv)--(uvm);
+\draw[arr] (uvm)--(sc);
+\draw[arr] (sc)--(out);
+
+\node[right=2mm of sc, font=\footnotesize, align=left] {$+$ Input RGB};
+\end{tikzpicture}
+\end{center}
+
+\textbf{Why this architecture.} The brief recommends \emph{predicting a deformation field rather than the flat image directly}. We use DINOv2-Large because it provides strong dense-feature priors at minimal cost (frozen for warm-up, then fine-tuned with a discriminative LR so the pretrained representations are not destroyed). The decoder is a plain ConvTranspose stack; the ViT output is already dense, and skip connections did not help in practice. The UV head is sigmoid-bounded to $[0, 1]$ to match the dataset's UV convention exactly. The forward-scatter dewarp is differentiable, which lets a small image-space loss term (described next) flow gradients back through the rectification step into the UV head at training time.
+
+\section{Loss Function Choice}
+
+The training objective combines three losses --- each one is on the brief's recommended list, and each is justified by a specific aspect of this task:
+
+\begin{itemize}[leftmargin=*, itemsep=0.2em, topsep=0.2em]
+\item \textbf{Masked $\ell_1$ on the UV map.} Direct supervision on the predicted $(u, v)$, restricted to foreground pixels using the dataset's \texttt{uv\_mask}. Per the brief: \emph{``Use the masks ... to compute loss only on the document pixels. This prevents the model from wasting capacity on the background.''} Background pixels have no meaningful UV target, so an unmasked loss would inject pure noise into the gradient.
+
+\item \textbf{Anisotropic Total-Variation smoothness on the UV map} (weight $0.005$). Paper surfaces curve smoothly --- physical paper does not have zigzag deformations --- so penalizing $|\partial \hat u / \partial x| + |\partial \hat u / \partial y|$ regularizes the prediction toward the true geometry.
+
+\item \textbf{Differentiable forward-scatter $\ell_1$} on the rectified output (weight $0.01$). The brief notes that ``standard pixel losses (MSE) may fail'' because of the photometric mismatch between the input and the flat ground truth; we therefore keep this term \emph{small} and use $\ell_1$ rather than MSE. Its purpose is not to chase pixel intensity but to let the UV head observe its own downstream rectification quality at training time --- the same UV error has very different image-space consequences depending on where on the page it occurs (e.g.\ at a steep fold vs.\ in a flat region), and this term routes that signal back through the differentiable splat. We restrict the loss to pixels where the scatter's coverage weight is above a small $\epsilon$ to avoid penalizing the model for unfilled holes that are an artifact of forward warping rather than a UV error.
+\end{itemize}
+
+We tried using \textbf{SSIM} as the image-space loss instead of $\ell_1$, as the brief recommends, but on the differentiable forward-scatter (which has no train-time hole-fill, so gradients flow correctly) the hole regions destroyed SSIM and produced unstable gradients. Masked $\ell_1$ with the coverage mask is mathematically a soft substitute for SSIM in this regime: it ignores hole regions and penalizes structural error within the document. Perceptual / VGG loss was considered but reserved for future work --- a UV-only model already cannot match the lit input to the unlit GT, so a perceptual loss in this stage adds noise rather than signal.
+
+The full objective is:
+\[
+\mathcal{L} \;=\; \mathcal{L}_{\text{UV}\ell_1}^{\text{masked}}
+\;+\; 0.005\!\cdot\!\mathrm{TV}(\hat u)
+\;+\; 0.01\!\cdot\!\mathcal{L}_{\ell_1}^{\text{scatter}}
+\]
+
+\section{Training Details}
+
+\begin{itemize}[leftmargin=*, itemsep=0.15em, topsep=0.1em]
+\item \textbf{Hardware:} NVIDIA GB10 (Blackwell), bf16 autocast.
+\item \textbf{Optimizer:} AdamW, $\beta = (0.9, 0.999)$, weight decay $10^{-4}$, gradient clip 1.0.
+\item \textbf{Schedule:} two-phase. Phase 1 ($\sim 10$ epochs): backbone frozen, decoder LR $1{\rm e}{-}4$. Phase 2 ($\sim 30$ epochs): backbone unfrozen with discriminative LR --- decoder $1{\rm e}{-}4$, backbone $1{\rm e}{-}5$ (10$\times$ smaller, to preserve DINOv2 priors). Cosine decay within each phase. A final fine-tune at decoder $1{\rm e}{-}5$, backbone $1{\rm e}{-}6$ for 10 more epochs at low LR.
+\item \textbf{Batch size / resolution:} $8 / 448 \times 448$.
+\item \textbf{Augmentation:} the geometric labels (UV map) are non-trivial to transform under random crop/flip, so we deliberately use no spatial augmentation. The dataset itself contains $\sim 1700$ samples spanning a wide range of paper deformations, camera pitches, and backgrounds, providing diversity. Photometric augmentation was not applied during training (would require relighting the GT, which is out of scope).
+\item \textbf{Per-epoch wall time:} $\sim$330 s. Total training wall clock: $\sim$3 hours across all phases.
+\item \textbf{Reproducibility:} every checkpoint stores the \texttt{argparse} args, epoch, and val metrics; the eval script reads architecture parameters from the checkpoint.
+\end{itemize}
+
+\section{Results}
+
+Validation set: 340 samples, native-resolution evaluation.
+
+\begin{center}
+\small
+\begin{tabular}{lccc}
+\toprule
+Setting & SSIM mean & SSIM median & PSNR mean \\
+\midrule
+Trained model (DINOv2-Large + UV regression) & 0.4536 & 0.4376 & 10.72 dB \\
+GT-UV oracle (perfect UV $+$ same scatter) & 0.5662 & 0.5468 & 11.27 dB \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The trained model reaches \textbf{80\% of the GT-UV oracle ceiling on SSIM}. The oracle is the upper bound any UV-predicting model can achieve on this dataset (perfect UV map fed through the same scatter dewarp); the gap between the oracle and SSIM = 1.0 is photometric --- shading and shadows are baked into the renders but absent from the flat GT --- and is explicitly out of scope for the geometric framing per the brief.
+
+\textbf{Loss convergence (loss curves).} Training and validation loss both decreased monotonically through the schedule. UV-L1 dropped from $\sim 0.019$ on the random init to $0.0073$ at convergence; TV smoothness stabilized around $0.011$; the differentiable-scatter image-L1 dropped from $\sim 0.30$ to $0.25$. Validation tracked training within $\sim 5\%$, indicating no overfitting. Per-epoch metrics are logged in \texttt{loss\_curves/train\_log.jsonl}; a plotted version is at \texttt{loss\_curves/all\_val\_curves.png} (validation loss + UV-L1 over epochs).
+
+\textbf{Comparison figures.} Twelve qualitative samples in the brief's required 4-panel format \textbf{[Input $\to$ Predicted UV $\to$ Rectified $\to$ Ground Truth]} are included in \texttt{sample\_predictions/}. Document boundaries are recovered correctly in 12/12 samples.
+
+\section{What Worked / What Didn't}
+
+\textbf{Worked.}
+\begin{itemize}[leftmargin=*, itemsep=0.1em, topsep=0.1em]
+\item \emph{Capacity scaling.} Moving from a small backbone (DINOv2-S, $\sim$22M) to large (DINOv2-L, $\sim$300M) gave a steady SSIM improvement at the cost of $\sim 4{\times}$ training time --- the bigger model captures the kind of subtle 3D-surface cues that pixel-level features cannot.
+\item \emph{Differentiable forward-scatter $\ell_1$ as an auxiliary signal.} Adding this term (small weight 0.01) on top of pure UV-L1 measurably improved SSIM and made the model penalise UV errors that produce the most visible image-space damage --- not just UV errors averaged uniformly across the canvas.
+\item \emph{Discriminative LR + frozen warm-up.} Training the decoder against a frozen backbone for the first phase prevented the random decoder from corrupting the pretrained DINOv2 features. Using a 10$\times$ smaller LR for the backbone in the unfrozen phase preserved its priors.
+\item \emph{Foreground UV-mask supervision.} Restricting UV-L1 to the document region (per the brief's recommendation) avoided wasting capacity on background pixels with meaningless UV targets.
+\end{itemize}
+
+\textbf{Didn't work.}
+\begin{itemize}[leftmargin=*, itemsep=0.1em, topsep=0.1em]
+\item \emph{Image-space $\ell_1$ at high weight.} Setting the image-space loss to $0.5$ relative to UV-L1 caused it to dominate the gradient and broke the UV head outright (regression below the UV-only baseline). Reducing the weight to $\le 0.02$ recovered training; we settled at $0.01$.
+\item \emph{SSIM as the image-space loss.} Hole regions in the differentiable forward-scatter (which deliberately has no train-time hole-fill, so gradients flow correctly) destroyed SSIM and produced unstable gradients. We replaced it with masked $\ell_1$ using the scatter's coverage weights as the mask.
+\item \emph{Skip connections in the decoder.} A U-Net-style fusion between encoder and decoder did not measurably improve UV accuracy --- the ViT output is already dense, and the extra parameters did not pay for themselves.
+\item \emph{bf16 throughout.} Running the geometric grid math in bf16 caused noticeable identity-grid imprecision (the $[-1, 1]$ base grid at $H{=}224$ has $\sim 0.009$-step spacing, below bf16's mantissa). We forced the geometric transform to fp32 while keeping the rest of the model in bf16 autocast.
+\end{itemize}
+
+\section{Final SSIM}
+
+\begin{center}
+\Large
+\textbf{SSIM = 0.4536 mean \quad / \quad 0.4376 median} \quad (340 val samples)
+\end{center}
+
+\end{document}
